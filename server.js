@@ -40,7 +40,7 @@ function getKSTTimeInfo() {
 }
 
 function makeDefaultLogo(text, bg) {
-  const svg = '\x3csvg xmlns="http://w3.org" width="80" height="80"\x3e\x3crect width="80" height="80" fill="' + bg + '"/\x3e\x3ctext x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#fff" font-size="28" font-weight="bold" font-family="sans-serif"\x3e' + text + '\x3c/text\x3e\x3c/svg\x3e';
+  const svg = '<svg xmlns="http://w3.org" width="80" height="80"><rect width="80" height="80" fill="' + bg + '"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="#fff" font-size="28" font-weight="bold" font-family="sans-serif">' + text + '</text></svg>';
   return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
 }
 
@@ -55,7 +55,7 @@ function createCandles(basePrice, count, stepSec) {
     const high = roundMoney(Math.max(open, close) + Math.random() * basePrice * 0.008);
     const low = Math.max(0.01, roundMoney(Math.min(open, close) - Math.random() * basePrice * 0.008));
     const vol = Math.floor(Math.random() * 4000) + 500;
-    candles.push({ time: now - i * stepSec, open, high, low, close, volume: vol });
+    candles.push({ time: now - i * stepSec, open: open, high: high, low: low, close: close, volume: vol });
     p = close;
   }
   return candles;
@@ -130,10 +130,10 @@ function saveDB() {
 
 function getScheduledAICount() {
   if (!db.aiConfig.enabled) return 0;
-  const { hour } = getKSTTimeInfo();
-  const { dayStart, dayEnd, dayCount, nightCount } = db.aiConfig;
-  const isDay = dayStart <= dayEnd ? (hour >= dayStart && hour < dayEnd) : (hour >= dayStart || hour < dayEnd);
-  return isDay ? dayCount : nightCount;
+  const kst = getKSTTimeInfo();
+  const cfg = db.aiConfig;
+  const isDay = cfg.dayStart <= cfg.dayEnd ? (kst.hour >= cfg.dayStart && kst.hour < cfg.dayEnd) : (kst.hour >= cfg.dayStart || kst.hour < cfg.dayEnd);
+  return isDay ? cfg.dayCount : cfg.nightCount;
 }
 
 function seedInitialBook(stock) {
@@ -160,7 +160,7 @@ function seedInitialBook(stock) {
 
 function updateStockCandles(stock, tradePrice, tradeQty) {
   const now = Math.floor(Date.now() / 1000);
-  Object.keys(TF_CONFIG).forEach(tf => {
+  Object.keys(TF_CONFIG).forEach(function(tf) {
     const cfg = TF_CONFIG[tf];
     if (!stock.candles[tf]) stock.candles[tf] = new Array();
     const list = stock.candles[tf];
@@ -180,18 +180,19 @@ function updateStockCandles(stock, tradePrice, tradeQty) {
 function cleanupExpiredData() {
   const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
-  db.recentTrades = db.recentTrades.filter(t => !t.ts || nowMs - t.ts < TEN_DAYS_MS);
-  db.stocks.forEach(stock => {
-    Object.keys(TF_CONFIG).forEach(tf => {
+  db.recentTrades = db.recentTrades.filter(function(t) { return !t.ts || nowMs - t.ts < TEN_DAYS_MS; });
+  db.stocks.forEach(function(stock) {
+    Object.keys(TF_CONFIG).forEach(function(tf) {
       if (stock.candles[tf]) {
-        stock.candles[tf] = stock.candles[tf].filter(c => nowSec - c.time < TEN_DAYS_SEC);
+        stock.candles[tf] = stock.candles[tf].filter(function(c) { return nowSec - c.time < TEN_DAYS_SEC; });
       }
     });
   });
-  Object.values(db.users).forEach(u => {
+  Object.values(db.users).forEach(function(u) {
     if (!u.openOrders || !u.openOrders.length) return;
     const rem = new Array();
-    for (const o of u.openOrders) {
+    for (let i = 0; i < u.openOrders.length; i++) {
+      const o = u.openOrders[i];
       if (o.createdAt && nowMs - o.createdAt >= TEN_DAYS_MS) {
         if (o.side === 'BUY') u.cash = roundMoney(u.cash + o.price * o.qty);
         else if (u.holdings[o.stockId]) u.holdings[o.stockId].shares += o.qty;
@@ -203,28 +204,32 @@ function cleanupExpiredData() {
   });
 }
 
-function runAI30MinAnalysis(force = false) {
+function runAI30MinAnalysis(force) {
   const now = Date.now();
   if (!force && now - (db.aiConfig.lastAnalysisAt || 0) < THIRTY_MIN_MS && Object.keys(db.aiConfig.cachedPlan || {}).length > 0) return;
   const plan = {};
-  db.stocks.forEach(stock => {
+  db.stocks.forEach(function(stock) {
     const candles = stock.candles['30m'] && stock.candles['30m'].length ? stock.candles['30m'] : stock.candles['1m'];
     const recent = candles.slice(-10);
-    const avgPrice = recent.length ? recent.reduce((s, c) => s + c.close, 0) / recent.length : stock.price;
+    const avgPrice = recent.length ? recent.reduce(function(s, c) { return s + c.close; }, 0) / recent.length : stock.price;
     const diffRatio = (stock.price - avgPrice) / (avgPrice || 1);
     let buyBias = 0.5 - diffRatio * 3.0;
     buyBias = Math.min(0.82, Math.max(0.18, buyBias));
-    plan[stock.id] = { fairValue: roundMoney(avgPrice), buyBias, analyzedAt: now };
+    plan[stock.id] = { fairValue: roundMoney(avgPrice), buyBias: buyBias, analyzedAt: now };
   });
   db.aiConfig.cachedPlan = plan;
   db.aiConfig.lastAnalysisAt = now;
 }
 
 function executeMarketMatch(stock, takerSide, qty, takerAI) {
-  let rem = qty, lastExecPrice = stock.price, totalExecQty = 0;
+  let rem = qty;
+  let lastExecPrice = stock.price;
+  let totalExecQty = 0;
+
   if (takerSide === 'BUY') {
-    const aiAsks = stock.aiOrders.filter(o => o.side === 'SELL').sort((a, b) => a.price - b.price);
-    for (const ord of aiAsks) {
+    const aiAsks = stock.aiOrders.filter(function(o) { return o.side === 'SELL'; }).sort(function(a, b) { return a.price - b.price; });
+    for (let i = 0; i < aiAsks.length; i++) {
+      const ord = aiAsks[i];
       if (rem <= 0) break;
       const fill = Math.min(rem, ord.qty);
       if (takerAI) {
@@ -238,12 +243,16 @@ function executeMarketMatch(stock, takerSide, qty, takerAI) {
       }
       const makerAI = db.aiAgents[ord.aiId - 1];
       if (makerAI) makerAI.cash = roundMoney(makerAI.cash + ord.price * fill);
-      ord.qty -= fill; rem -= fill; lastExecPrice = ord.price; totalExecQty += fill;
+      ord.qty -= fill;
+      rem -= fill;
+      lastExecPrice = ord.price;
+      totalExecQty += fill;
     }
-    stock.aiOrders = stock.aiOrders.filter(o => o.qty > 0);
+    stock.aiOrders = stock.aiOrders.filter(function(o) { return o.qty > 0; });
   } else {
-    const aiBids = stock.aiOrders.filter(o => o.side === 'BUY').sort((a, b) => b.price - a.price);
-    for (const ord of aiBids) {
+    const aiBids = stock.aiOrders.filter(function(o) { return o.side === 'BUY'; }).sort(function(a, b) { return b.price - a.price; });
+    for (let i = 0; i < aiBids.length; i++) {
+      const ord = aiBids[i];
       if (rem <= 0) break;
       const fill = Math.min(rem, ord.qty);
       if (takerAI) {
@@ -259,10 +268,4 @@ function executeMarketMatch(stock, takerSide, qty, takerAI) {
         mh.avg = roundMoney((mh.shares * mh.avg + ord.price * fill) / (mh.shares + fill));
         mh.shares += fill;
       }
-      ord.qty -= fill; rem -= fill; lastExecPrice = ord.price; totalExecQty += fill;
-    }
-    stock.aiOrders = stock.aiOrders.filter(o => o.qty > 0);
-  }
-  if (totalExecQty > 0) {
-    stock.price = lastExecPrice;
-    updateStockCandles(stock, lastExecPrice, totalExecQty);
+      ord.qty -= fill;
