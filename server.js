@@ -7,6 +7,7 @@ const PORT = process.env.PORT || 3000;
 const DATA_FILE = path.join(__dirname, 'exchange_data.json');
 
 app.use(express.json({ limit: '5mb' }));
+app.use(express.static(__dirname));
 
 const DEFAULT_AI_CAPITAL = 200000;
 const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
