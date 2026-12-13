@@ -58,6 +58,15 @@ const DEFAULT_STOCKS = [
   }
 ];
 
+const AI_LIST = [
+  { id: "AI_1", name: "AI Trader 1", threshold: 0.005 },
+  { id: "AI_2", name: "AI Trader 2", threshold: 0.010 },
+  { id: "AI_3", name: "AI Trader 3", threshold: 0.015 }
+];
+
+const AI_INTERVAL = 30 * 60 * 1000;
+let aiCycleRunning = false;
+
 // ==================================
 // 데이터베이스 초기화
 // ==================================
@@ -84,7 +93,25 @@ async function initializeDatabase() {
     console.log("Default stocks created.");
   }
 
+  const { error: aiError } = await supabase
+    .from("ai_accounts")
+    .upsert(
+      AI_LIST.map(ai => ({
+        id: ai.id,
+        name: ai.name,
+        cash: 200000,
+        currency: "USD",
+        is_active: true
+      })),
+      { onConflict: "id", ignoreDuplicates: true }
+    );
+
+  if (aiError) {
+    throw new Error("AI account initialization failed: " + aiError.message);
+  }
+
   console.log("Supabase database connected.");
+  console.log("AI accounts initialized.");
 }
 
 // ==================================
@@ -124,6 +151,169 @@ async function authenticate(req, res, next) {
 }
 
 // ==================================
+// AI 매매 실행
+// ==================================
+
+async function executeAITrade(ai, stock, side, quantity) {
+  const { data, error } = await supabase.rpc("ai_execute_trade", {
+    p_ai_id: ai.id,
+    p_stock_id: stock.id,
+    p_side: side,
+    p_quantity: quantity,
+    p_price: stock.price
+  });
+
+  if (error) {
+    throw new Error(
+      `${ai.id} ${stock.id} ${side}: ${error.message}`
+    );
+  }
+
+  console.log("AI TRADE:", data);
+  return data;
+}
+
+// ==================================
+// AI 분석 및 매매
+// ==================================
+
+async function runAITradingCycle() {
+  if (aiCycleRunning) {
+    console.log("AI cycle already running. Skipped.");
+    return;
+  }
+
+  aiCycleRunning = true;
+
+  const runKey = "ai-" + Date.now();
+
+  try {
+    const { data: run, error: runError } = await supabase
+      .from("ai_runs")
+      .insert({
+        run_key: runKey,
+        status: "running",
+        details: { source: "render" }
+      })
+      .select("id")
+      .single();
+
+    if (runError) throw runError;
+
+    const { data: stocks, error: stockError } = await supabase
+      .from("stocks")
+      .select("id, name, symbol, price, previous_price")
+      .order("id");
+
+    if (stockError) throw stockError;
+
+    const { data: accounts, error: accountError } = await supabase
+      .from("ai_accounts")
+      .select("id, name, cash, is_active")
+      .eq("is_active", true);
+
+    if (accountError) throw accountError;
+
+    let tradeCount = 0;
+    let analysisCount = 0;
+
+    for (const aiConfig of AI_LIST) {
+      const ai = accounts.find(a => a.id === aiConfig.id);
+
+      if (!ai) continue;
+
+      for (const stock of stocks) {
+        const price = Number(stock.price);
+        const previousPrice = Number(stock.previous_price);
+
+        if (
+          !Number.isFinite(price) ||
+          !Number.isFinite(previousPrice) ||
+          price <= 0 ||
+          previousPrice <= 0
+        ) {
+          continue;
+        }
+
+        analysisCount++;
+
+        const change = (price - previousPrice) / previousPrice;
+        const threshold = aiConfig.threshold;
+
+        const { data: position, error: positionError } = await supabase
+          .from("ai_positions")
+          .select("quantity")
+          .eq("ai_id", ai.id)
+          .eq("stock_id", stock.id)
+          .maybeSingle();
+
+        if (positionError) throw positionError;
+
+        const held = Number(position?.quantity || 0);
+        const cash = Number(ai.cash);
+
+        // 상승 추세: 현재 현금의 최대 5%로 매수
+        if (change >= threshold && cash >= price) {
+          const budget = Math.min(cash * 0.05, 10000);
+          const quantity = Math.floor(budget / price);
+
+          if (quantity > 0) {
+            await executeAITrade(ai, stock, "buy", quantity);
+            ai.cash -= quantity * price;
+            tradeCount++;
+          }
+        }
+
+        // 하락 추세: 보유 주식의 최대 25% 매도
+        else if (change <= -threshold && held >= 1) {
+          const quantity = Math.max(1, Math.floor(held * 0.25));
+          const safeQuantity = Math.min(quantity, held);
+
+          await executeAITrade(ai, stock, "sell", safeQuantity);
+          tradeCount++;
+        }
+      }
+    }
+
+    await supabase
+      .from("ai_runs")
+      .update({
+        status: "completed",
+        finished_at: new Date().toISOString(),
+        details: {
+          source: "render",
+          analysisCount,
+          tradeCount
+        }
+      })
+      .eq("id", run.id);
+
+    console.log(
+      `AI cycle completed. Analyses: ${analysisCount}, Trades: ${tradeCount}`
+    );
+
+  } catch (error) {
+    console.error("AI cycle error:", error.message);
+
+    try {
+      await supabase
+        .from("ai_runs")
+        .update({
+          status: "failed",
+          finished_at: new Date().toISOString(),
+          details: { error: error.message }
+        })
+        .eq("run_key", runKey);
+    } catch (updateError) {
+      console.error("AI run update failed:", updateError.message);
+    }
+
+  } finally {
+    aiCycleRunning = false;
+  }
+}
+
+// ==================================
 // 서버 상태 확인
 // ==================================
 
@@ -143,6 +333,7 @@ app.get("/health", async (req, res) => {
     status: "online",
     server: "SISC Exchange",
     database: "connected",
+    aiEnabled: true,
     timestamp: Date.now()
   });
 });
@@ -171,6 +362,55 @@ app.get("/api/stocks", async (req, res) => {
     res.status(500).json({
       error: "Could not load stocks"
     });
+  }
+});
+
+// ==================================
+// AI 자산 및 거래 조회
+// ==================================
+
+app.get("/api/ai/status", async (req, res) => {
+  try {
+    const [accounts, positions, trades, runs] = await Promise.all([
+      supabase
+        .from("ai_accounts")
+        .select("id, name, cash, currency, is_active")
+        .order("id"),
+
+      supabase
+        .from("ai_positions")
+        .select("ai_id, stock_id, quantity, average_price")
+        .order("ai_id"),
+
+      supabase
+        .from("ai_trades")
+        .select("ai_id, stock_id, side, quantity, price, total_amount, created_at")
+        .order("created_at", { ascending: false })
+        .limit(30),
+
+      supabase
+        .from("ai_runs")
+        .select("run_key, status, started_at, finished_at, details")
+        .order("started_at", { ascending: false })
+        .limit(10)
+    ]);
+
+    if (accounts.error) throw accounts.error;
+    if (positions.error) throw positions.error;
+    if (trades.error) throw trades.error;
+    if (runs.error) throw runs.error;
+
+    res.json({
+      success: true,
+      accounts: accounts.data,
+      positions: positions.data,
+      recentTrades: trades.data,
+      recentRuns: runs.data
+    });
+
+  } catch (error) {
+    console.error("AI status error:", error.message);
+    res.status(500).json({ error: "Could not load AI status" });
   }
 });
 
@@ -259,9 +499,16 @@ async function startServer() {
     app.listen(PORT, "0.0.0.0", () => {
       console.log("================================");
       console.log("SISC Exchange Server Started");
-      console.log("Port:", PORT);
       console.log("Database: Supabase");
+      console.log("AI Trading: Enabled");
+      console.log("AI Interval: 30 minutes");
       console.log("================================");
+
+      // 서버 시작 후 첫 분석
+      runAITradingCycle();
+
+      // 이후 30분마다 분석
+      setInterval(runAITradingCycle, AI_INTERVAL);
     });
 
   } catch (error) {
