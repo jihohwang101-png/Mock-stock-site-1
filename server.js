@@ -13,6 +13,7 @@ app.use(express.json({ limit: "1mb" }));
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const CRON_SECRET = process.env.CRON_SECRET;
 
 if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
   console.error("Supabase environment variables are missing.");
@@ -64,7 +65,6 @@ const AI_LIST = [
   { id: "AI_3", name: "AI Trader 3", threshold: 0.015 }
 ];
 
-const AI_INTERVAL = 30 * 60 * 1000;
 let aiCycleRunning = false;
 
 // ==================================
@@ -180,7 +180,7 @@ async function executeAITrade(ai, stock, side, quantity) {
 async function runAITradingCycle() {
   if (aiCycleRunning) {
     console.log("AI cycle already running. Skipped.");
-    return;
+    return { success: false, skipped: true };
   }
 
   aiCycleRunning = true;
@@ -291,6 +291,7 @@ async function runAITradingCycle() {
     console.log(
       `AI cycle completed. Analyses: ${analysisCount}, Trades: ${tradeCount}`
     );
+    return { success: true, analysisCount, tradeCount };
 
   } catch (error) {
     console.error("AI cycle error:", error.message);
@@ -307,11 +308,51 @@ async function runAITradingCycle() {
     } catch (updateError) {
       console.error("AI run update failed:", updateError.message);
     }
+    return { success: false, error: "AI cycle failed" };
 
   } finally {
     aiCycleRunning = false;
   }
 }
+
+// ==================================
+// 예약된 AI 실행 (Render Cron Job)
+// ==================================
+
+app.post("/api/ai/run", async (req, res) => {
+  if (!CRON_SECRET) {
+    return res.status(503).json({ error: "Cron endpoint is not configured" });
+  }
+
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const expected = CRON_SECRET;
+
+  const tokenBuffer = Buffer.from(token);
+  const expectedBuffer = Buffer.from(expected);
+
+  if (
+    tokenBuffer.length !== expectedBuffer.length ||
+    !require("crypto").timingSafeEqual(tokenBuffer, expectedBuffer)
+  ) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  try {
+    const result = await runAITradingCycle();
+
+    if (!result || !result.success) {
+      return res.status(result && result.skipped ? 409 : 500).json(
+        result || { success: false, error: "AI cycle did not complete" }
+      );
+    }
+
+    return res.json(result);
+  } catch (error) {
+    console.error("Cron AI endpoint error:", error.message);
+    return res.status(500).json({ error: "AI cycle failed" });
+  }
+});
 
 // ==================================
 // 서버 상태 확인
@@ -504,11 +545,7 @@ async function startServer() {
       console.log("AI Interval: 30 minutes");
       console.log("================================");
 
-      // 서버 시작 후 첫 분석
-      runAITradingCycle();
-
-      // 이후 30분마다 분석
-      setInterval(runAITradingCycle, AI_INTERVAL);
+      console.log("AI Trading: Waiting for scheduled Cron Job requests");
     });
 
   } catch (error) {
